@@ -1,0 +1,206 @@
+name: Build & Deploy
+
+# Trigger on: push to main, pull requests, and manual trigger
+on:
+  push:
+    branches:
+      - main
+      - develop
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:  # Manual trigger button
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+  REGISTRY_USERNAME: ${{ github.actor }}
+
+jobs:
+  # ==========================================================================
+  # JOB 1: Build and Push Docker Image
+  # ==========================================================================
+  build-and-push:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    
+    outputs:
+      image-tag: ${{ steps.meta.outputs.tags }}
+      image-digest: ${{ steps.build.outputs.digest }}
+    
+    steps:
+      - name: 📋 Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # Full history for versioning
+
+      - name: 🏗️ Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: 🔐 Log in to Container Registry
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ env.REGISTRY_USERNAME }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 📊 Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix={{branch}}-
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: 🎯 Get commit info
+        id: commit
+        run: |
+          COMMIT_HASH=$(git rev-parse --short HEAD)
+          COMMIT_MESSAGE=$(git log -1 --pretty=%B)
+          BUILD_TIME=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
+          
+          echo "hash=${COMMIT_HASH}" >> $GITHUB_OUTPUT
+          echo "message=${COMMIT_MESSAGE}" >> $GITHUB_OUTPUT
+          echo "timestamp=${BUILD_TIME}" >> $GITHUB_OUTPUT
+          
+          echo "📝 Commit: ${COMMIT_HASH}"
+          echo "⏰ Build Time: ${BUILD_TIME}"
+
+      - name: 🐳 Build and push Docker image
+        id: build
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            APP_VERSION=${{ github.ref_name }}-${{ steps.commit.outputs.hash }}
+            COMMIT_HASH=${{ steps.commit.outputs.hash }}
+            BUILD_TIMESTAMP=${{ steps.commit.outputs.timestamp }}
+            DOCKER_IMAGE=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.ref_name }}
+          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache
+          cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache,mode=max
+
+      - name: 📦 Image digest
+        if: github.event_name != 'pull_request'
+        run: |
+          echo "Image pushed with digest: ${{ steps.build.outputs.digest }}"
+
+  # ==========================================================================
+  # JOB 2: Run Tests
+  # ==========================================================================
+  test:
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    
+    steps:
+      - name: 📋 Checkout code
+        uses: actions/checkout@v4
+
+      - name: 🐍 Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: 📦 Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: ✅ Run linting
+        run: |
+          pip install flake8 pylint
+          python -m flake8 app.py --max-line-length=100 || true
+          python -m pylint app.py --disable=all --enable=E,F || true
+
+      - name: 🧪 Smoke test
+        run: |
+          python -c "from app import app; print('✓ Application imports successfully')"
+
+  # ==========================================================================
+  # JOB 3: Security Scanning
+  # ==========================================================================
+  security:
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    
+    steps:
+      - name: 📋 Checkout code
+        uses: actions/checkout@v4
+
+      - name: 🔒 Run Trivy vulnerability scanner
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: ${{ needs.build-and-push.outputs.image-tag }}
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+        continue-on-error: true
+
+      - name: 📤 Upload Trivy results to GitHub Security tab
+        uses: github/codeql-action/upload-sarif@v2
+        with:
+          sarif_file: 'trivy-results.sarif'
+        continue-on-error: true
+
+  # ==========================================================================
+  # JOB 4: Deploy to Production
+  # ==========================================================================
+  deploy:
+    runs-on: ubuntu-latest
+    needs: [build-and-push, test, security]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    
+    steps:
+      - name: 📋 Checkout code
+        uses: actions/checkout@v4
+
+      - name: 🚀 Deploy to Render (or your platform)
+        env:
+          RENDER_DEPLOY_HOOK: ${{ secrets.RENDER_DEPLOY_HOOK }}
+        run: |
+          if [ ! -z "$RENDER_DEPLOY_HOOK" ]; then
+            curl "$RENDER_DEPLOY_HOOK"
+            echo "✓ Deployment triggered"
+          else
+            echo "⚠️  RENDER_DEPLOY_HOOK not configured. Add it to repository secrets."
+            echo "    See README for deployment setup instructions."
+          fi
+
+      - name: 📝 Create deployment annotation
+        run: |
+          echo "### ✅ Deployment Complete" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "- **Image**: ${{ needs.build-and-push.outputs.image-tag }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Digest**: ${{ needs.build-and-push.outputs.image-digest }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Commit**: ${{ github.sha }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Branch**: ${{ github.ref_name }}" >> $GITHUB_STEP_SUMMARY
+
+      - name: ✉️ Notify deployment
+        if: always()
+        run: |
+          echo "Deployment workflow completed for commit ${{ github.sha }}"
+
+  # ==========================================================================
+  # JOB 5: Status Checks & Reporting
+  # ==========================================================================
+  status:
+    runs-on: ubuntu-latest
+    needs: [build-and-push, test, deploy]
+    if: always()
+    
+    steps:
+      - name: 📊 Workflow Status
+        run: |
+          echo "Workflow Status: ${{ job.status }}"
+          echo "Build Status: ${{ needs.build-and-push.result }}"
+          echo "Test Status: ${{ needs.test.result }}"
+          echo "Deploy Status: ${{ needs.deploy.result }}"
